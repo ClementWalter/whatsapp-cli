@@ -1260,7 +1260,7 @@ async def _listen_once(device: Device) -> None:
         server = await asyncio.start_unix_server(handle, path=str(LISTEN_SOCK))
         try:
             if not device.prekeys_uploaded:
-                await _upload_prekeys(session, device)
+                await _upload_prekeys(session, device, signal)
             active = Node(tag="iq", attrs={"to": JID(server="s.whatsapp.net"), "type": "set", "id": "listen-active", "xmlns": "passive"}, content=[Node(tag="active")])
             try:
                 await session.request_iq(active, timeout=5.0)
@@ -3215,7 +3215,7 @@ async def _fetch_pushnames(fs: FrameSocket, ns) -> None:
     log.info("usync added %d pushNames to contacts", new_count)
 
 
-async def _upload_prekeys(session: InboundSession, device: Device) -> None:
+async def _upload_prekeys(session: InboundSession, device: Device, signal: SignalSession) -> None:
     """First-pair pre-key upload — sends the IQ and waits for the result.
 
     On success persists ``device.prekeys_uploaded = True`` so we don't repeat
@@ -3237,6 +3237,10 @@ async def _upload_prekeys(session: InboundSession, device: Device) -> None:
             "signature": device.signed_pre_key.signature,
         },
     )
+    # The phone encrypts to these keys as soon as the server publishes them, often
+    # within this connection (the first-pair history sync), so the live store
+    # holds their private halves before the upload, not only the next process.
+    signal.save_one_time_prekeys(batch)
     log.info("uploading %d one-time pre-keys (id %d…%d)",
              len(batch), batch[0]["key_id"], batch[-1]["key_id"])
     try:
@@ -3259,6 +3263,7 @@ async def _upload_prekeys(session: InboundSession, device: Device) -> None:
 async def _post_success(
     session: InboundSession,
     device: Device,
+    signal: SignalSession,
     *,
     seconds: float = 60.0,
     idle: float = 3.0,
@@ -3275,7 +3280,7 @@ async def _post_success(
 
     # First-pair: upload one-time prekeys so the phone's UI can resolve.
     if not device.prekeys_uploaded:
-        await _upload_prekeys(session, device)
+        await _upload_prekeys(session, device, signal)
 
     active_iq = Node(
         tag="iq",
@@ -3765,11 +3770,12 @@ async def _login_handshake_once(
                 return
             node = decode_node(ns.decrypt_frame(ct))
             if node.tag == "success":
-                session, _signal = _open_inbound(fs, ns, device)
+                session, signal = _open_inbound(fs, ns, device)
                 try:
                     await _post_success(
                         session,
                         device,
+                        signal,
                         seconds=seconds,
                         idle=idle,
                         fetch_groups=fetch_groups,
